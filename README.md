@@ -1,9 +1,9 @@
 ![Maintained](https://img.shields.io/badge/Maintained%3F-yes-green.svg)
 ![WoW Classic](https://img.shields.io/badge/WoW%20Classic-TBC%20%7C%20SoD%20%7C%20Forever-9cf.svg)
 ![License](https://img.shields.io/badge/license-MIT-green.svg)
-![CurseForge Downloads](https://img.shields.io/curseforge/dt/958792)
+![CurseForge Downloads](https://img.shields.io/curseforge/dt/1445436)
 
-### Download from the official [CurseForge website](https://www.curseforge.com/wow/addons/gearscoreclassic)
+### Download from the official [CurseForge website](https://www.curseforge.com/wow/addons/gearscoretbcclassic)
 
 ---
 
