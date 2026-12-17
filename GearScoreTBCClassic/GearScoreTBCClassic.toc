@@ -1,9 +1,10 @@
 ## Interface: 20506
 ## Interface-Classic: 11508
 ## Interface-BCC: 20506
+## Interface-Forever: 16001
 ## Title: GearScoreTBCClassic
 ## Notes: Calculates gearscore, a general metric for itemization strength
-## Version: 1.2.0
+## Version: 1.3.0
 ## Author: Yago (original by gk646)
 ## OptionalDeps: Blizzard_InspectUI
 ## LoadOnDemand: 0

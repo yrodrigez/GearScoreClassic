@@ -1,5 +1,22 @@
 # Changelog
 
+## 1.3.0 - 2026-12-17
+- Added WoW Forever (1.60.x) support.
+- Tooltips use `TooltipDataProcessor` on clients without the legacy `OnTooltipSetUnit`/`OnTooltipSetItem` scripts.
+- Item APIs use `C_Item` when available.
+- GearScore now matches TacoTip (the multi-engine TacoTip build, including WoW Forever):
+  - Epic items below item level 100 use GearScoreLite's dedicated formula (higher scores for Classic-era epics).
+  - Bracket size: Classic Era and Forever 200, TBC 400.
+  - Solid colour per bracket (Trash, Common, Uncommon, Superior, Epic, Legendary, Artifact); item scores are coloured too.
+  - Average item level is the average of the equipped items (empty slots no longer count as 0).
+  - Hunters: melee weapons are weighted ×0.3164 only while a ranged weapon is equipped; thrown weapons count ×5.3224; a HunterScore line is shown in item tooltips.
+  - Enchants and gems no longer add to the score. The detailed tooltip still shows missing enchants and gems.
+- Fixed Lua errors from protected ("secret") values on newer clients such as Forever.
+- Fixed the GearScore display being hidden behind the character and inspect models.
+- Forever: the display sits above the weapon slots by default, on a dark strip for readability.
+- Fixed the inspect GearScore display not being attached to the inspect window (it is now created when the inspect UI loads).
+- Options checkbox falls back to `UICheckButtonTemplate` on clients without the legacy template.
+
 ## 1.2.0 - 2026-07-18
 - Added item tooltip GearScore comparison against equipped gear.
 - Added enchant and gem GearScore breakdowns, including missing bonus values.

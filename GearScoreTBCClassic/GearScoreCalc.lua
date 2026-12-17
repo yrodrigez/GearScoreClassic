@@ -9,12 +9,137 @@ inspectScoreFrame = nil
 local _, PLAYER_CLASS = UnitClass("player")
 
 IS_MANUAL_INSPECT_ACTIVE = false
+
+local floor = math.floor
+
+-- ---------------------------------------------------------------------------
+-- Secret values
+-- ---------------------------------------------------------------------------
+-- Newer clients (e.g. Forever 1.60.x) can hand addon code "secret" values (unit
+-- tokens, GUIDs, item links) in restricted situations. Passing one to a gated API
+-- such as C_Item.GetItemInfo, or comparing/indexing with it, raises a Lua error.
+-- Every value that comes from the game is checked with IsSecret before use, and
+-- gated calls are wrapped in pcall.
+local function IsSecret(v)
+    if type(v) == "nil" then return false end
+    local isSecretFn = _G.issecretvalue
+    if type(isSecretFn) == "function" then
+        local ok, isSec = pcall(isSecretFn, v)
+        if not ok or isSec == true then return true end
+    end
+    local canAccessFn = _G.canaccessvalue
+    if type(canAccessFn) == "function" then
+        local ok, canAcc = pcall(canAccessFn, v)
+        if not ok or canAcc == false then return true end
+    end
+    return false
+end
+
+-- Calls a unit API safely: returns nothing if the unit is secret, the call fails,
+-- or one of the first two results is secret.
+local function SafeUnitCall(fn, unit, ...)
+    if type(fn) ~= "function" or type(unit) ~= "string" or IsSecret(unit) then return nil end
+    local ok, a, b, c = pcall(fn, unit, ...)
+    if not ok or IsSecret(a) or IsSecret(b) then return nil end
+    return a, b, c
+end
+
+local function SafeUnitGUID(unit)
+    local guid = SafeUnitCall(UnitGUID, unit)
+    if type(guid) == "string" then return guid end
+    return nil
+end
+
+local function SafeUnitClass(unit)
+    return SafeUnitCall(UnitClass, unit)
+end
+
+local function SafeInventoryItemLink(unit, slot)
+    local link = SafeUnitCall(GetInventoryItemLink, unit, slot)
+    if type(link) == "string" then return link end
+    return nil
+end
+
+local function SafeInventoryItemID(unit, slot)
+    return SafeUnitCall(GetInventoryItemID, unit, slot)
+end
+
+GearScoreCalc.IsSecret = IsSecret
+GearScoreCalc.SafeUnitCall = SafeUnitCall
+GearScoreCalc.SafeUnitGUID = SafeUnitGUID
+
+-- Client compatibility: newer clients (e.g. Forever, interface 16xxx) move item
+-- APIs into C_Item; older Classic clients keep the globals.
+local RawGetItemInfo = (C_Item and C_Item.GetItemInfo) or GetItemInfo
+local RawGetItemInfoInstant = (C_Item and C_Item.GetItemInfoInstant) or GetItemInfoInstant
+local RawGetItemStats = (C_Item and C_Item.GetItemStats) or GetItemStats
+local RawIsEquippableItem = (C_Item and C_Item.IsEquippableItem) or IsEquippableItem
+local RawRequestLoadItemDataByID = C_Item and C_Item.RequestLoadItemDataByID
+
+local function IsUsableLink(link)
+    return type(link) == "string" and not IsSecret(link)
+end
+
+local function SafeGetItemInfo(link)
+    if not IsUsableLink(link) or type(RawGetItemInfo) ~= "function" then return nil end
+    local ok, name, itemLink, rarity, level, minLevel, itemType, subType, stackCount, equipLoc =
+        pcall(RawGetItemInfo, link)
+    if not ok or IsSecret(itemLink) or IsSecret(rarity) or IsSecret(level) or IsSecret(equipLoc) then
+        return nil
+    end
+    return name, itemLink, rarity, level, minLevel, itemType, subType, stackCount, equipLoc
+end
+
+local function SafeGetItemInfoInstant(link)
+    if not IsUsableLink(link) or type(RawGetItemInfoInstant) ~= "function" then return nil end
+    local ok, itemID, itemType, subType, equipLoc, icon, classID, subClassID = pcall(RawGetItemInfoInstant, link)
+    if not ok or IsSecret(classID) or IsSecret(subClassID) then return nil end
+    return itemID, itemType, subType, equipLoc, icon, classID, subClassID
+end
+
+local function SafeGetItemStats(link)
+    if not IsUsableLink(link) or type(RawGetItemStats) ~= "function" then return nil end
+    local ok, stats = pcall(RawGetItemStats, link)
+    if not ok or type(stats) ~= "table" then return nil end
+    return stats
+end
+
+local function SafeIsEquippableItem(link)
+    if not IsUsableLink(link) or type(RawIsEquippableItem) ~= "function" then return false end
+    local ok, equippable = pcall(RawIsEquippableItem, link)
+    return ok and not IsSecret(equippable) and equippable == true
+end
+
+local function RequestItemData(link)
+    if not IsUsableLink(link) or type(RawRequestLoadItemDataByID) ~= "function" then return end
+    local itemID = tonumber(link:match("item:(%d+)"))
+    if itemID then
+        pcall(RawRequestLoadItemDataByID, itemID)
+    end
+end
+
+local TOC_VERSION = select(4, GetBuildInfo()) or 0
+local IS_FOREVER = TOC_VERSION >= 16000 and TOC_VERSION < 20000
+
 local fontPath = "Fonts\\FRIZQT__.TTF"  -- Standard WoW font
-local BRACKET_SIZE = 400  -- TBC bracket size (Classic=200, TBC=400, WotLK=1000)
-local MAX_GEAR_SCORE = BRACKET_SIZE * 6 - 1  -- 2399 for TBC
-local GS_SCALE = 1.8618  -- GearScoreLite base scale factor
-local GS_ENCHANT_MODIFIER = 1.05  -- 5% increase for enchanted items
-local GS_GEM_SCORE_PER_GEM = 5    -- Flat score bonus per socketed gem
+
+-- ---------------------------------------------------------------------------
+-- GearScore formula
+-- ---------------------------------------------------------------------------
+-- Matches TacoTip's GearScore module (AcidBomb's multi-engine fork, the TacoTip
+-- build published for WoW Forever), itself based on GearScoreLite.
+--   Bracket size: Classic Era & Forever 200, TBC 400, everything else 1000.
+local BRACKET_SIZE = 1000
+if TOC_VERSION < 20000 then
+    BRACKET_SIZE = 200
+elseif TOC_VERSION < 30000 then
+    BRACKET_SIZE = 400
+end
+local MAX_SCORE = BRACKET_SIZE * 7
+local GS_SCALE = 1.8618               -- GearScoreLite base scale factor
+local ITEM_BAND_SCALE = 11.25         -- item scores are coloured on the character-total scale
+local HUNTER_MELEE_WEIGHT = 0.3164
+local HUNTER_RANGED_WEIGHT = 5.3224
 local TOOLTIP_DETAIL_INDENT = "   "
 local SPONSOR_GUILD_NAME = "Everlasting Vendetta"
 local SPONSOR_GUILD_RECRUITMENT = "Pala&Druid Heal and shadow priest"
@@ -25,11 +150,14 @@ local SPONSOR_NAMEPLATES = {}
 local MAX_RETRIES = 3
 local INSPECT_RETRY_DELAY = 0.2
 local INSPECT_RETRIES = {}
-local TOTAL_EQUIPPABLE_SLOTS = 17
-local ADDON_VERSION = "1.2.0"
+local FRAME_RETRY_DELAY = 0.5
+local FRAME_MAX_RETRIES = 5
+local ADDON_VERSION = "1.3.0"
 
 print("|cFFFFFF00" .. "GearScoreTBCClassic+ " .. "|r" .. "|cFF00FF00" .. ADDON_VERSION .. "|r" .. "|cFFFFFF00" .. " by " .. "|r" .. "|cFFFFA500" .. "gk646" .. "|r")
 
+-- { slot modifier, enchantable } -- slot modifiers as in TacoTip/GearScoreLite.
+-- Equip locations not listed here (tabard, ammo, bags...) score 0 with item level 0.
 local itemTypeInfo = {
     ["INVTYPE_RELIC"] = { 0.3164, false },
     ["INVTYPE_TRINKET"] = { 0.5625, false },
@@ -55,9 +183,6 @@ local itemTypeInfo = {
     ["INVTYPE_FINGER"] = { 0.5625, false },
     ["INVTYPE_CLOAK"] = { 0.5625, true },
     ["INVTYPE_BODY"] = { 0, false },
-    ["INVTYPE_TABARD"] = { 0, false },
-    ["INVTYPE_AMMO"] = { 0, false },
-    ["INVTYPE_BAG"] = { 0, false },
 }
 
 local equipmentSlotsByType = {
@@ -85,7 +210,6 @@ local equipmentSlotsByType = {
     ["INVTYPE_THROWN"] = { 18 },
     ["INVTYPE_RANGEDRIGHT"] = { 18 },
     ["INVTYPE_RELIC"] = { 18 },
-    ["INVTYPE_TABARD"] = { 19 },
 }
 
 local socketStatKeys = {
@@ -102,52 +226,33 @@ local enchantableRangedSubclasses = {
     [18] = true, -- Crossbows
 }
 
--- Single linear formula table (no hard item level breakpoint).
+-- GearScoreLite formula tables, selected by rarity and item level (see ScoreItem).
 local GS_Formula = {
-    [4] = { A = 26.0000, B = 1.2000 },
-    [3] = { A = 0.7500, B = 1.8000 },
-    [2] = { A = 8.0000, B = 2.0000 },
-    [1] = { A = 0.0000, B = 2.2500 },
+    A = {
+        [4] = { A = 91.4500, B = 0.6500 },
+        [3] = { A = 81.3750, B = 0.8125 },
+        [2] = { A = 73.0000, B = 1.0000 },
+    },
+    B = {
+        [4] = { A = 26.0000, B = 1.2000 },
+        [3] = { A = 0.7500, B = 1.8000 },
+        [2] = { A = 8.0000, B = 2.0000 },
+        [1] = { A = 0.0000, B = 2.2500 },
+    },
+    C = {
+        [4] = { A = 0.2500, B = 1.6275 },
+    },
 }
 
--- GearScoreLite bracket-based color quality table
+-- Solid colour per bracket (TacoTip).
 local GS_Quality = {
-    [BRACKET_SIZE * 6] = {
-        Red = { A = 0.94, B = BRACKET_SIZE * 5, C = 0.00006, D = 1 },
-        Green = { A = 0, B = 0, C = 0, D = 0 },
-        Blue = { A = 0.47, B = BRACKET_SIZE * 5, C = 0.00047, D = -1 },
-        Description = "Legendary"
-    },
-    [BRACKET_SIZE * 5] = {
-        Red = { A = 0.69, B = BRACKET_SIZE * 4, C = 0.00025, D = 1 },
-        Green = { A = 0.97, B = BRACKET_SIZE * 4, C = 0.00096, D = -1 },
-        Blue = { A = 0.28, B = BRACKET_SIZE * 4, C = 0.00019, D = 1 },
-        Description = "Epic"
-    },
-    [BRACKET_SIZE * 4] = {
-        Red = { A = 0.0, B = BRACKET_SIZE * 3, C = 0.00069, D = 1 },
-        Green = { A = 1, B = BRACKET_SIZE * 3, C = 0.00003, D = -1 },
-        Blue = { A = 0.5, B = BRACKET_SIZE * 3, C = 0.00022, D = -1 },
-        Description = "Superior"
-    },
-    [BRACKET_SIZE * 3] = {
-        Red = { A = 0.12, B = BRACKET_SIZE * 2, C = 0.00012, D = -1 },
-        Green = { A = 0, B = BRACKET_SIZE * 2, C = 0.001, D = 1 },
-        Blue = { A = 1, B = BRACKET_SIZE * 2, C = 0.00050, D = -1 },
-        Description = "Uncommon"
-    },
-    [BRACKET_SIZE * 2] = {
-        Red = { A = 1, B = BRACKET_SIZE, C = 0.00088, D = -1 },
-        Green = { A = 1, B = BRACKET_SIZE, C = 0.001, D = -1 },
-        Blue = { A = 1, B = 0, C = 0.00000, D = 0 },
-        Description = "Common"
-    },
-    [BRACKET_SIZE] = {
-        Red = { A = 0.55, B = 0, C = 0.00045, D = 1 },
-        Green = { A = 0.55, B = 0, C = 0.00045, D = 1 },
-        Blue = { A = 0.55, B = 0, C = 0.00045, D = 1 },
-        Description = "Trash"
-    },
+    [BRACKET_SIZE]     = { r = 0.50, g = 0.50, b = 0.50, label = "Trash" },
+    [BRACKET_SIZE * 2] = { r = 1.00, g = 1.00, b = 1.00, label = "Common" },
+    [BRACKET_SIZE * 3] = { r = 0.12, g = 0.81, b = 0.04, label = "Uncommon" },
+    [BRACKET_SIZE * 4] = { r = 0.12, g = 0.40, b = 0.83, label = "Superior" },
+    [BRACKET_SIZE * 5] = { r = 0.63, g = 0.20, b = 0.83, label = "Epic" },
+    [BRACKET_SIZE * 6] = { r = 1.00, g = 0.63, b = 0.00, label = "Legendary" },
+    [BRACKET_SIZE * 7] = { r = 0.92, g = 0.10, b = 0.10, label = "Artifact" },
 }
 
 local DEFAULT_CHAR_POS = { x = 73, y = 240 }
@@ -166,6 +271,14 @@ local function CreateGearScoreFrame(name, parentFrame, defaultX, defaultY)
     frame.bg:SetHeight(24)
     frame.bg:SetColorTexture(1, 0.82, 0, 0.14)
     frame.bg:Hide()
+
+    -- Forever draws the display over the 3D model, so add a dark strip for readability.
+    frame.shade = frame:CreateTexture(nil, "BACKGROUND", nil, -1)
+    frame.shade:SetPoint("LEFT", frame, "LEFT", 5, 0)
+    frame.shade:SetPoint("RIGHT", frame, "RIGHT", -5, 0)
+    frame.shade:SetHeight(24)
+    frame.shade:SetColorTexture(0, 0, 0, 0.6)
+    frame.shade:SetShown(IS_FOREVER)
 
     frame.scoreValueText = frame:CreateFontString(nil, "OVERLAY", "GameFontNormal")
     frame.scoreValueText:SetFont(fontPath, 14)
@@ -199,6 +312,7 @@ local function CreateGearScoreFrame(name, parentFrame, defaultX, defaultY)
     end)
     frame:SetScript("OnDragStop", function(self)
         self:StopMovingOrSizing()
+        self.usesDefaultPosition = false
         -- Reanchor relative to parent
         local parent = self:GetParent()
         if parent and parent:GetLeft() and self:GetLeft() then
@@ -212,12 +326,93 @@ local function CreateGearScoreFrame(name, parentFrame, defaultX, defaultY)
     return frame
 end
 
+-- Newer clients (e.g. Forever) draw the character/inspect model at a higher frame
+-- level than our frame, hiding the text. Keep the frame above any model frame.
+local function RaiseAboveModels(frame)
+    if not frame then return end
+    local parent = frame:GetParent()
+    if not parent then return end
+    local level = parent:GetFrameLevel()
+    local models = { CharacterModelScene, CharacterModelFrame, InspectModelScene, InspectModelFrame }
+    for i = 1, #models do
+        local model = models[i]
+        if model and model.GetFrameLevel then
+            level = math.max(level, model:GetFrameLevel())
+        end
+    end
+    frame:SetFrameLevel(level + 10)
+end
+
+local function GetModelFrame(isInspect)
+    local candidates = isInspect and { InspectModelFrame, InspectModelScene }
+        or { CharacterModelScene, CharacterModelFrame }
+    local fallback
+    for i = 1, #candidates do
+        local model = candidates[i]
+        if model and model.GetCenter then
+            if model:IsShown() then return model end
+            fallback = fallback or model
+        end
+    end
+    return fallback
+end
+
+-- Default position. On Forever the character/inspect layout differs from Classic,
+-- so sit just above the weapon slot row, horizontally centred on the model.
+local function ApplyDefaultPosition(frame, isInspect)
+    if not frame then return end
+    local parent = frame:GetParent()
+    local weaponSlot = isInspect and InspectSecondaryHandSlot or CharacterSecondaryHandSlot
+    local pos = isInspect and DEFAULT_INSPECT_POS or DEFAULT_CHAR_POS
+    frame:ClearAllPoints()
+    if IS_FOREVER and weaponSlot then
+        -- The weapon row is not centred in the panel, so shift to the model's centre.
+        local xOffset = 0
+        local model = GetModelFrame(isInspect)
+        local modelX = model and model:GetCenter()
+        local slotX = weaponSlot:GetCenter()
+        if modelX and slotX then
+            xOffset = modelX - slotX
+        end
+        frame:SetPoint("BOTTOM", weaponSlot, "TOP", xOffset, 2)
+    else
+        frame:SetPoint("BOTTOMLEFT", parent, "BOTTOMLEFT", pos.x, pos.y)
+    end
+    frame.usesDefaultPosition = true
+end
+
+-- Forever: lay the texts out as one centred line and size the dark strip to fit.
+local function LayoutCentered(frame)
+    if not IS_FOREVER or not frame then return end
+    local gap = 14
+    local labelW = frame.text:GetStringWidth() or 0
+    local scoreW = frame.scoreValueText:GetStringWidth() or 0
+    local ilvlLabelW = frame.avgItemLevelLabel:GetStringWidth() or 0
+    local ilvlW = frame.avgItemLevelText:GetStringWidth() or 0
+    local total = labelW + 4 + scoreW + gap + ilvlLabelW + 4 + ilvlW
+
+    frame.text:ClearAllPoints()
+    frame.text:SetPoint("LEFT", frame, "CENTER", -total / 2, 0)
+    frame.scoreValueText:ClearAllPoints()
+    frame.scoreValueText:SetPoint("LEFT", frame.text, "RIGHT", 4, 0)
+    frame.avgItemLevelLabel:ClearAllPoints()
+    frame.avgItemLevelLabel:SetPoint("LEFT", frame.scoreValueText, "RIGHT", gap, 0)
+
+    frame.shade:ClearAllPoints()
+    frame.shade:SetPoint("CENTER", frame, "CENTER", 0, 0)
+    frame.shade:SetSize(total + 16, 24)
+end
+
 scoreFrame = CreateGearScoreFrame("GearScoreDisplay", PaperDollFrame, DEFAULT_CHAR_POS.x, DEFAULT_CHAR_POS.y)
-inspectScoreFrame = CreateGearScoreFrame("InspectGearScoreDisplay", InspectFrame, DEFAULT_INSPECT_POS.x, DEFAULT_INSPECT_POS.y)
+ApplyDefaultPosition(scoreFrame, false)
+-- The inspect frame is created once Blizzard_InspectUI has loaded (see EnsureInspectFrame),
+-- because InspectFrame does not exist yet when this file runs.
 
 -- Position management
 local function SaveFramePosition(frame, key)
     if not GearScoreTBCClassicDB or not frame:GetLeft() then return end
+    -- Not moved by the user: keep following the (auto-centred) default position
+    if frame.usesDefaultPosition then return end
     local parent = frame:GetParent()
     if not parent or not parent:GetLeft() then return end
     local x = frame:GetLeft() - parent:GetLeft()
@@ -231,6 +426,7 @@ local function RestoreFramePosition(frame, key)
     if pos and pos.x and pos.y then
         frame:ClearAllPoints()
         frame:SetPoint("BOTTOMLEFT", frame:GetParent(), "BOTTOMLEFT", pos.x, pos.y)
+        frame.usesDefaultPosition = false
     end
 end
 
@@ -245,6 +441,27 @@ function GearScoreCalc.InitSavedVars()
     if inspectScoreFrame and InspectFrame then
         RestoreFramePosition(inspectScoreFrame, "inspectPos")
     end
+end
+
+-- Creates the inspect GearScore frame inside InspectFrame (load-on-demand UI).
+-- Safe to call repeatedly; returns the frame or nil if InspectFrame is not loaded yet.
+function GearScoreCalc.EnsureInspectFrame()
+    if inspectScoreFrame then
+        return inspectScoreFrame
+    end
+    if not InspectFrame then
+        return nil
+    end
+    inspectScoreFrame = CreateGearScoreFrame("InspectGearScoreDisplay", InspectFrame,
+        DEFAULT_INSPECT_POS.x, DEFAULT_INSPECT_POS.y)
+    ApplyDefaultPosition(inspectScoreFrame, true)
+    RestoreFramePosition(inspectScoreFrame, "inspectPos")
+    if isUnlocked then
+        inspectScoreFrame:EnableMouse(true)
+        inspectScoreFrame.bg:Show()
+        inspectScoreFrame:SetFrameStrata("DIALOG")
+    end
+    return inspectScoreFrame
 end
 
 function GearScoreCalc.CreateOptionsPanel()
@@ -263,10 +480,18 @@ function GearScoreCalc.CreateOptionsPanel()
     description:SetJustifyH("LEFT")
     description:SetText("Choose how much GearScore information is shown in item tooltips.")
 
-    local checkbox = CreateFrame("CheckButton", "GearScoreTBCClassicShowTooltipDetailsCheckButton", panel,
-        "InterfaceOptionsCheckButtonTemplate")
+    local checkboxName = "GearScoreTBCClassicShowTooltipDetailsCheckButton"
+    -- InterfaceOptionsCheckButtonTemplate is gone in newer clients; fall back to UICheckButtonTemplate.
+    local checkboxTemplate = "InterfaceOptionsCheckButtonTemplate"
+    if C_XMLUtil and C_XMLUtil.GetTemplateInfo and not C_XMLUtil.GetTemplateInfo(checkboxTemplate) then
+        checkboxTemplate = "UICheckButtonTemplate"
+    end
+    local checkbox = CreateFrame("CheckButton", checkboxName, panel, checkboxTemplate)
     checkbox:SetPoint("TOPLEFT", description, "BOTTOMLEFT", -2, -16)
-    _G[checkbox:GetName() .. "Text"]:SetText("Show detailed item GearScore tooltip")
+    local checkboxLabel = checkbox.Text or _G[checkboxName .. "Text"]
+    if checkboxLabel then
+        checkboxLabel:SetText("Show detailed item GearScore tooltip")
+    end
     checkbox:SetScript("OnClick", function(self)
         GearScoreTBCClassicDB.showTooltipDetails = self:GetChecked() and true or false
     end)
@@ -298,6 +523,7 @@ local function SetUnlocked(unlock)
             frame.bg:Hide()
             frame:SetFrameStrata("MEDIUM")
         end
+        RaiseAboveModels(frame)
     end
     if not unlock then
         SaveFramePosition(scoreFrame, "characterPos")
@@ -308,11 +534,9 @@ local function SetUnlocked(unlock)
 end
 
 local function ResetPositions()
-    scoreFrame:ClearAllPoints()
-    scoreFrame:SetPoint("BOTTOMLEFT", PaperDollFrame, "BOTTOMLEFT", DEFAULT_CHAR_POS.x, DEFAULT_CHAR_POS.y)
+    ApplyDefaultPosition(scoreFrame, false)
     if inspectScoreFrame and InspectFrame then
-        inspectScoreFrame:ClearAllPoints()
-        inspectScoreFrame:SetPoint("BOTTOMLEFT", InspectFrame, "BOTTOMLEFT", DEFAULT_INSPECT_POS.x, DEFAULT_INSPECT_POS.y)
+        ApplyDefaultPosition(inspectScoreFrame, true)
     end
     if GearScoreTBCClassicDB then
         GearScoreTBCClassicDB.characterPos = nil
@@ -350,38 +574,115 @@ SlashCmdList["GEARSCORE"] = function(msg)
 end
 
 
--- GearScoreLite bracket-based color interpolation
-local function GetGearScoreColor(gearScore)
-    if not gearScore or gearScore <= 0 then
-        return 0.55, 0.55, 0.55, "Trash"
+-- Bracket colour for a score (TacoTip GetQuality)
+local function GetQuality(score)
+    score = tonumber(score)
+    if not score then
+        return 0.5, 0.5, 0.5, "Trash"
     end
-    if gearScore > MAX_GEAR_SCORE then
-        gearScore = MAX_GEAR_SCORE
+    if score > MAX_SCORE then
+        score = MAX_SCORE
     end
-    for i = 0, 5 do
-        if gearScore > i * BRACKET_SIZE and gearScore <= (i + 1) * BRACKET_SIZE then
-            local bracket = GS_Quality[(i + 1) * BRACKET_SIZE]
-            local r = bracket.Red.A + ((gearScore - bracket.Red.B) * bracket.Red.C) * bracket.Red.D
-            -- Note: Green/Blue swap preserved from original GearScoreLite
-            local g = bracket.Blue.A + ((gearScore - bracket.Blue.B) * bracket.Blue.C) * bracket.Blue.D
-            local b = bracket.Green.A + ((gearScore - bracket.Green.B) * bracket.Green.C) * bracket.Green.D
-            return r, g, b, bracket.Description
+    for i = 0, 6 do
+        if score > i * BRACKET_SIZE and score <= (i + 1) * BRACKET_SIZE then
+            local q = GS_Quality[(i + 1) * BRACKET_SIZE]
+            return q.r, q.g, q.b, q.label
         end
     end
-    return 0.55, 0.55, 0.55, "Trash"
-end
-
--- Returns in r g b values from 0.0 - 1.0
-local function GetColorForGearScore(gearScore)
-    local r, g, b = GetGearScoreColor(gearScore)
-    return r, g, b
+    return 0.5, 0.5, 0.5, "Trash"
 end
 
 -- Returns the color string which can be used in text formatting
 local function GetColorForGearScoreText(gearScore)
-    local r, g, b = GetGearScoreColor(gearScore)
+    local r, g, b = GetQuality(gearScore)
     return string.format("|cff%02x%02x%02x", r * 255, g * 255, b * 255)
 end
+
+-- Scores a single item exactly like TacoTip (GearScoreLite formula).
+-- Returns gearScore, itemLevel, r, g, b, equipLoc, ready.
+-- ready is false while the item data is not cached yet (a load is requested).
+local function ScoreItem(itemLink)
+    if not IsUsableLink(itemLink) then
+        return 0, 0, 0.1, 0.1, 0.1, nil, true
+    end
+
+    local _, linkOut, rarity, level, _, _, _, _, equipLoc = SafeGetItemInfo(itemLink)
+    if not linkOut or not rarity or not level or not equipLoc then
+        RequestItemData(itemLink)
+        return 0, 0, 0.1, 0.1, 0.1, nil, false
+    end
+
+    local slotData = itemTypeInfo[equipLoc]
+    if not slotData then
+        return 0, 0, 0.1, 0.1, 0.1, equipLoc, true
+    end
+
+    local qualityScale = 1
+    if rarity == 5 then        -- Legendary
+        qualityScale = 1.3
+        rarity = 4
+    elseif rarity == 1 then    -- Common
+        qualityScale = 0.005
+        rarity = 2
+    elseif rarity == 0 then    -- Poor
+        qualityScale = 0.005
+        rarity = 2
+    elseif rarity == 7 then    -- Heirloom
+        rarity = 3
+        level = 187.05
+    end
+
+    local formulaTable
+    if level < 100 and rarity == 4 then
+        formulaTable = GS_Formula.C
+    elseif level < 168 and rarity == 4 then
+        formulaTable = GS_Formula.B
+    elseif level < 148 and rarity == 3 then
+        formulaTable = GS_Formula.B
+    elseif level < 138 and rarity == 2 then
+        formulaTable = GS_Formula.B
+    elseif level <= 120 then
+        formulaTable = GS_Formula.B
+    else
+        formulaTable = GS_Formula.A
+    end
+
+    if rarity >= 2 and rarity <= 4 then
+        local formula = formulaTable[rarity]
+        local gearScore = floor(((level - formula.A) / formula.B) * slotData[1] * GS_SCALE * qualityScale)
+        -- Colour from the displayed score, on the character-total scale
+        local r, g, b = GetQuality(gearScore * ITEM_BAND_SCALE)
+        if level == 187.05 then
+            level = 0   -- heirlooms do not count towards the average item level
+        end
+        if gearScore < 0 then
+            gearScore = 0
+            r, g, b = GetQuality(1)
+        end
+        return gearScore, level, r, g, b, equipLoc, true
+    end
+
+    return 0, 0, 0.1, 0.1, 0.1, equipLoc, true
+end
+
+-- Hunter item score shown in item tooltips (TacoTip GetItemHunterScore)
+local function HunterItemScore(gearScore, equipLoc)
+    if not gearScore or gearScore == 0 then
+        return 0
+    end
+    if equipLoc == "INVTYPE_2HWEAPON" or equipLoc == "INVTYPE_WEAPONMAINHAND"
+        or equipLoc == "INVTYPE_WEAPONOFFHAND" or equipLoc == "INVTYPE_WEAPON"
+        or equipLoc == "INVTYPE_HOLDABLE" then
+        return floor(gearScore * HUNTER_MELEE_WEIGHT)
+    elseif equipLoc == "INVTYPE_RANGEDRIGHT" or equipLoc == "INVTYPE_RANGED" or equipLoc == "INVTYPE_THROWN" then
+        return floor(gearScore * HUNTER_RANGED_WEIGHT)
+    end
+    return gearScore
+end
+
+-- ---------------------------------------------------------------------------
+-- Enchant / gem information (tooltip details only, not part of the score)
+-- ---------------------------------------------------------------------------
 
 -- Tries to find the enchant id from an itemLink
 local function GetEnchantIDFromItemLink(itemLink)
@@ -401,7 +702,7 @@ local function GetGemCountFromItemLink(itemLink)
 end
 
 local function GetSocketCount(itemLink)
-    local itemStats = GetItemStats(itemLink)
+    local itemStats = SafeGetItemStats(itemLink)
     if not itemStats then
         return 0
     end
@@ -420,7 +721,7 @@ local function GetEnchantPolicy(itemLink, itemEquipLoc, defaultEnchantable)
     end
 
     if itemEquipLoc == "INVTYPE_RANGED" or itemEquipLoc == "INVTYPE_RANGEDRIGHT" then
-        local _, _, _, _, _, itemClassID, itemSubClassID = GetItemInfoInstant(itemLink)
+        local _, _, _, _, _, itemClassID, itemSubClassID = SafeGetItemInfoInstant(itemLink)
         local canBeScoped = itemClassID == 2 and enchantableRangedSubclasses[itemSubClassID] == true
         return canBeScoped, canBeScoped
     end
@@ -428,123 +729,130 @@ local function GetEnchantPolicy(itemLink, itemEquipLoc, defaultEnchantable)
     return defaultEnchantable, defaultEnchantable
 end
 
--- Calculates the score of a single individual item (based on GearScoreLite formula)
-local function CalculateItemScore(itemLink, classToken)
-    if not itemLink then
-        return 0, 0, 0, 0, 0, false, false, 0
-    end
-
-    local itemName, _, itemRarity, itemLevel, _, _, _, _, itemEquipLoc = GetItemInfo(itemLink)
-
-    -- If data is not ready, retry later
-    if not itemName or not itemRarity or not itemLevel or not itemEquipLoc then
-        C_Timer.After(0.2, function()
-            CalculateItemScore(itemLink, classToken)
-        end)
-        return 0, 0, 0, 0, 0, false, false, 0
-    end
-
+-- Returns hasEnchant, showMissingEnchant, gemCount, socketCount for an item link.
+local function GetItemEnhancements(itemLink, itemEquipLoc)
     local slotData = itemTypeInfo[itemEquipLoc]
-    if not slotData then
-        return 0, 0, 0, 0, 0, false, false, 0
+    if not IsUsableLink(itemLink) or not slotData then
+        return false, false, 0, 0
     end
-
-    local slotModifier = slotData[1]
     local supportsEnchant, showMissingEnchant = GetEnchantPolicy(itemLink, itemEquipLoc, slotData[2])
+    local enchantID = supportsEnchant and GetEnchantIDFromItemLink(itemLink) or nil
+    local hasEnchant = enchantID ~= nil and enchantID > 0
+    local gemCount = GetGemCountFromItemLink(itemLink)
+    local socketCount = math.max(GetSocketCount(itemLink), gemCount)
+    return hasEnchant, showMissingEnchant, gemCount, socketCount
+end
 
-    -- Rarity adjustments (from GearScoreLite)
-    local qualityScale = 1
-    local isHeirloom = false
-    if itemRarity == 5 then        -- Legendary
-        qualityScale = 1.3
-        itemRarity = 4
-    elseif itemRarity == 1 then    -- Common
-        qualityScale = 0.005
-        itemRarity = 2
-    elseif itemRarity == 0 then    -- Poor
-        qualityScale = 0.005
-        itemRarity = 2
-    elseif itemRarity == 7 then    -- Heirloom
-        itemRarity = 3
-        itemLevel = 187.05
-        isHeirloom = true
-    end
+-- ---------------------------------------------------------------------------
+-- Character totals (TacoTip GetScore)
+-- ---------------------------------------------------------------------------
 
-    local formula = GS_Formula[itemRarity]
-    if itemRarity < 2 or itemRarity > 4 or not formula then
-        return 0, itemLevel, 0, 0, 0, false, false, 0
-    end
+-- Returns gearScore, avgItemLevel, itemMissing.
+-- itemMissing is true when an equipped item could not be read yet (not cached).
+local function CalculateGearScoreAndAverageItemLevel(unit)
+    local _, classToken = SafeUnitClass(unit)
+    local isHunter = classToken == "HUNTER"
+    local itemMissing = false
 
-    local gearScore = math.floor(
-        ((itemLevel - formula.A) / formula.B) * slotModifier * GS_SCALE * qualityScale
-    )
-
-    -- Reset heirloom item level for avg calculation
-    if isHeirloom then
-        itemLevel = 0
-    end
-
-    if gearScore < 0 then
-        gearScore = 0
-    end
-
-    -- Hunter class adjustments (from GearScoreLite)
-    if classToken == "HUNTER" then
-        if itemEquipLoc == "INVTYPE_2HWEAPON" or itemEquipLoc == "INVTYPE_WEAPONMAINHAND"
-            or itemEquipLoc == "INVTYPE_WEAPONOFFHAND" or itemEquipLoc == "INVTYPE_WEAPON"
-            or itemEquipLoc == "INVTYPE_HOLDABLE" then
-            gearScore = math.floor(gearScore * 0.3164)
-        elseif itemEquipLoc == "INVTYPE_RANGED" or itemEquipLoc == "INVTYPE_RANGEDRIGHT" then
-            gearScore = math.floor(gearScore * 5.3224)
+    -- Slots 1-18 without the shirt (4); the tabard (19) never counts.
+    local links = {}
+    for slot = 1, 18 do
+        if slot ~= 4 then
+            local link = SafeInventoryItemLink(unit, slot)
+            if link then
+                links[slot] = link
+            elseif SafeInventoryItemID(unit, slot) then
+                itemMissing = true
+            end
         end
     end
 
-    local baseGearScore = gearScore
-
-    -- Enchant bonus (addon enhancement)
-    local enchantID
-    if supportsEnchant then
-        enchantID = GetEnchantIDFromItemLink(itemLink)
+    -- A hunter's melee weapons are only down-weighted while a ranged weapon is equipped.
+    local hunterMeleeWeight = 1
+    if isHunter and (links[18] or SafeInventoryItemID(unit, 18)) then
+        hunterMeleeWeight = HUNTER_MELEE_WEIGHT
     end
-    local hasEnchant = enchantID ~= nil and enchantID > 0
-    if hasEnchant then
-        gearScore = math.floor(gearScore * GS_ENCHANT_MODIFIER)
+
+    -- Titan's Grip: a two-hander next to an off-hand counts half.
+    local mainHandGrip, offHandGrip = 1, 1
+    if links[16] and links[17] then
+        if select(9, SafeGetItemInfo(links[16])) == "INVTYPE_2HWEAPON" then
+            mainHandGrip = 0.5
+        end
+        if select(9, SafeGetItemInfo(links[17])) == "INVTYPE_2HWEAPON" then
+            offHandGrip = 0.5
+        end
     end
-    local enchantBonus = gearScore - baseGearScore
 
-    -- Gem bonus (addon enhancement)
-    local gemCount = GetGemCountFromItemLink(itemLink)
-    local gemBonus = gemCount * GS_GEM_SCORE_PER_GEM
-    gearScore = gearScore + gemBonus
-    local socketCount = math.max(GetSocketCount(itemLink), gemCount)
+    local totalScore, itemCount, levelTotal = 0, 0, 0
+    for slot = 1, 18 do
+        local link = links[slot]
+        if link then
+            local score, level, _, _, _, _, ready = ScoreItem(link)
+            if not ready then
+                itemMissing = true
+            else
+                if isHunter then
+                    if slot == 16 or slot == 17 then
+                        score = score * hunterMeleeWeight
+                    elseif slot == 18 then
+                        score = score * HUNTER_RANGED_WEIGHT
+                    end
+                end
+                if slot == 16 then
+                    score = score * mainHandGrip
+                elseif slot == 17 then
+                    score = score * offHandGrip
+                end
+                totalScore = totalScore + score
+                itemCount = itemCount + 1
+                levelTotal = levelTotal + level
+            end
+        end
+    end
 
-    return gearScore, itemLevel, baseGearScore, enchantBonus, gemCount, hasEnchant, showMissingEnchant, socketCount
+    if totalScore > 0 and itemCount > 0 then
+        local shown = floor(totalScore)
+        if shown < 1 then
+            shown = 1   -- a positive total is still scored gear
+        end
+        return shown, floor(levelTotal / itemCount), itemMissing
+    end
+    return 0, 0, itemMissing
 end
 
+-- Hunter weighting of the player's own slots, used for the tooltip comparison.
+local function GetPlayerSlotWeight(slot)
+    if PLAYER_CLASS ~= "HUNTER" then
+        return 1
+    end
+    if slot == 16 or slot == 17 then
+        if SafeInventoryItemLink("player", 18) or SafeInventoryItemID("player", 18) then
+            return HUNTER_MELEE_WEIGHT
+        end
+    elseif slot == 18 then
+        return HUNTER_RANGED_WEIGHT
+    end
+    return 1
+end
 
 local function GetEquippedItemScore(slotID)
-    local itemLink = GetInventoryItemLink("player", slotID)
+    local itemLink = SafeInventoryItemLink("player", slotID)
     if not itemLink then
         return 0
     end
-
-    local score = CalculateItemScore(itemLink, PLAYER_CLASS)
-    return score
+    local score = ScoreItem(itemLink)
+    return score * GetPlayerSlotWeight(slotID)
 end
 
-
+-- Returns equippedScore, targetSlot for an item of the given equip location.
 local function GetEquippedComparisonScore(itemEquipLoc)
     local slots = equipmentSlotsByType[itemEquipLoc]
     if not slots then
         return nil
     end
 
-    local mainHandItemLink = GetInventoryItemLink("player", 16)
-    local mainHandEquipLoc
-    if mainHandItemLink then
-        local _, _, _, _, _, _, _, _, equipLoc = GetItemInfo(mainHandItemLink)
-        mainHandEquipLoc = equipLoc
-    end
+    local mainHandEquipLoc = select(9, SafeGetItemInfo(SafeInventoryItemLink("player", 16)))
 
     -- A two-hand weapon, or an off-hand equipped beside one, replaces the full weapon setup.
     local replacesBothWeaponSlots = itemEquipLoc == "INVTYPE_2HWEAPON"
@@ -555,70 +863,29 @@ local function GetEquippedComparisonScore(itemEquipLoc)
                 or itemEquipLoc == "INVTYPE_HOLDABLE"))
 
     if replacesBothWeaponSlots then
-        return GetEquippedItemScore(16) + GetEquippedItemScore(17)
+        return GetEquippedItemScore(16) + GetEquippedItemScore(17), slots[1]
     end
 
     if itemEquipLoc == "INVTYPE_WEAPON" and (not CanDualWield or not CanDualWield()) then
-        return GetEquippedItemScore(16)
+        return GetEquippedItemScore(16), 16
     end
 
     local equippedScore = GetEquippedItemScore(slots[1])
+    local targetSlot = slots[1]
     for i = 2, #slots do
-        equippedScore = math.min(equippedScore, GetEquippedItemScore(slots[i]))
-    end
-
-    return equippedScore
-end
-
-local function CalculateGearScoreAndAverageItemLevel(unit)
-    local totalScore = 0
-    local totalItemLevel = 0
-    local itemMissing = false
-    local _, classToken = UnitClass(unit)
-    local mainHandItemLink = nil
-    local mainHandItemLevel = 0
-
-    -- Loop through all the equipment slots
-    for i = 1, 19 do
-        -- Skip the body (shirt, slot 4) and tabard (slot 19)
-        if i ~= 4 and i ~= 19 then
-            local itemLink = GetInventoryItemLink(unit, i)
-            if itemLink then
-                local itemScore, iLevel = CalculateItemScore(itemLink, classToken)
-                totalScore = totalScore + itemScore
-                if iLevel and iLevel > 0 then
-                    totalItemLevel = totalItemLevel + iLevel
-                end
-                if i == 16 then -- Main hand slot
-                    mainHandItemLink = itemLink
-                    mainHandItemLevel = iLevel or 0
-                end
-            else
-                -- Check if the slot is not legitimately empty
-                local itemID = GetInventoryItemID(unit, i)
-                if itemID then
-                    itemMissing = true
-                end
-            end
+        local slotScore = GetEquippedItemScore(slots[i])
+        if slotScore < equippedScore then
+            equippedScore = slotScore
+            targetSlot = slots[i]
         end
     end
 
-    local offHandItemLink = GetInventoryItemLink(unit, 17)
-    if not offHandItemLink and mainHandItemLink and mainHandItemLevel > 0 then
-        local _, _, _, _, _, _, _, _, mainHandEquipLoc = GetItemInfo(mainHandItemLink)
-        -- Count a two-hand weapon for both weapon slots so avg ilvl stays stable.
-        if mainHandEquipLoc == "INVTYPE_2HWEAPON" then
-            totalItemLevel = totalItemLevel + mainHandItemLevel
-        end
-    end
-
-    local avgItemLevel = (totalItemLevel / TOTAL_EQUIPPABLE_SLOTS) or 0
-    return totalScore, avgItemLevel, itemMissing
+    return equippedScore, targetSlot
 end
 
 local function CalculateAndCacheGearScore(unit)
     local gearScore, avgItemLevel, itemMissing = CalculateGearScoreAndAverageItemLevel(unit)
-    local guid = UnitGUID(unit)
+    local guid = SafeUnitGUID(unit)
     if guid and gearScore and avgItemLevel then
         local cachedData = GEAR_SCORE_CACHE[guid]
         if not cachedData or cachedData[1] ~= gearScore or cachedData[2] ~= avgItemLevel then
@@ -638,15 +905,36 @@ function GearScoreCalc.OnInspectFrameHide()
 end
 
 function GearScoreCalc.UpdateFrame(frame, unit)
-    local score, avgItemLevel, _ = CalculateAndCacheGearScore(unit)
-    local r, g, b = GetColorForGearScore(score)
+    if not frame then return end
+    RaiseAboveModels(frame)
+    if IS_FOREVER and frame.usesDefaultPosition then
+        -- Re-centre once the panel is laid out (positions are unknown before first show)
+        ApplyDefaultPosition(frame, frame == inspectScoreFrame)
+    end
+    local score, avgItemLevel, itemMissing = CalculateAndCacheGearScore(unit)
+    local r, g, b = GetQuality(score)
 
     -- Set the numerical gear score with color
     frame.scoreValueText:SetTextColor(r, g, b)
-    frame.scoreValueText:SetText(math.floor(score + 0.5))
+    frame.scoreValueText:SetText(score)
 
     -- Set the average item level text
-    frame.avgItemLevelText:SetText(math.floor(avgItemLevel + 0.5))
+    frame.avgItemLevelText:SetText(avgItemLevel)
+    LayoutCentered(frame)
+
+    -- Some item data was not cached yet: refresh shortly
+    if itemMissing then
+        frame.gsRetries = (frame.gsRetries or 0) + 1
+        if frame.gsRetries <= FRAME_MAX_RETRIES then
+            C_Timer.After(FRAME_RETRY_DELAY, function()
+                if frame:IsVisible() then
+                    GearScoreCalc.UpdateFrame(frame, unit)
+                end
+            end)
+        end
+    else
+        frame.gsRetries = 0
+    end
 end
 
 function GearScoreCalc.OnPlayerEquipmentChanged()
@@ -654,23 +942,27 @@ function GearScoreCalc.OnPlayerEquipmentChanged()
 end
 
 function GearScoreCalc.AddGearScoreToTooltip(tooltip, unit)
-    if unit then
-        local guid = UnitGUID(unit)
-        local gearScore, avgItemLevel
+    local guid = SafeUnitGUID(unit)
+    if not guid then return end
 
-        -- Get cached data
-        local cachedData = GEAR_SCORE_CACHE[guid]
-        if cachedData then
-            gearScore, avgItemLevel = unpack(cachedData)
-        end
-
-        -- Display the gearscore
-        if gearScore and gearScore > 0 then
-            local color = GetColorForGearScoreText(gearScore)
-            tooltip:AddLine("Gear Score: " .. color .. math.floor(gearScore + 0.5))
-            tooltip:Show()  -- Force tooltip to refresh
-        end
+    local gearScore
+    local cachedData = GEAR_SCORE_CACHE[guid]
+    if cachedData then
+        gearScore = cachedData[1]
     end
+
+    -- Display the gearscore
+    if gearScore and gearScore > 0 then
+        local color = GetColorForGearScoreText(gearScore)
+        tooltip:AddLine("GearScore: " .. color .. gearScore .. "|r")
+        tooltip:Show()  -- Force tooltip to refresh
+    end
+end
+
+local function SafeGuildName(unit)
+    local guildName = SafeUnitCall(GetGuildInfo, unit)
+    if type(guildName) == "string" then return guildName end
+    return nil
 end
 
 local function IsSponsorGuild(guildName)
@@ -679,9 +971,9 @@ local function IsSponsorGuild(guildName)
 end
 
 function GearScoreCalc.AddSponsorToTooltip(tooltip, unit)
-    if not tooltip or not unit or not IsSponsorGuild(GetGuildInfo(unit)) then return end
+    if not tooltip or not unit or not IsSponsorGuild(SafeGuildName(unit)) then return end
 
-    local unitKey = UnitGUID(unit) or UnitName(unit)
+    local unitKey = SafeUnitGUID(unit) or SafeUnitCall(UnitName, unit)
     if unitKey and tooltip.gearScoreSponsorUnit == unitKey then
         return
     end
@@ -710,14 +1002,15 @@ local function GetSponsorNameplateBadge(namePlate)
 end
 
 function GearScoreCalc.OnNamePlateUnitAdded(unit, attempt)
-    if not unit or not UnitExists(unit) or not UnitIsPlayer(unit) or not C_NamePlate then return end
+    if type(unit) ~= "string" or IsSecret(unit) or not C_NamePlate then return end
+    if not SafeUnitCall(UnitExists, unit) or not SafeUnitCall(UnitIsPlayer, unit) then return end
 
-    local namePlate = C_NamePlate.GetNamePlateForUnit(unit)
-    if not namePlate or (namePlate.IsForbidden and namePlate:IsForbidden()) then return end
+    local okPlate, namePlate = pcall(C_NamePlate.GetNamePlateForUnit, unit)
+    if not okPlate or not namePlate or (namePlate.IsForbidden and namePlate:IsForbidden()) then return end
 
     SPONSOR_NAMEPLATES[unit] = namePlate
     local badge = GetSponsorNameplateBadge(namePlate)
-    local guildName = GetGuildInfo(unit)
+    local guildName = SafeGuildName(unit)
     if IsSponsorGuild(guildName) then
         badge:Show()
         return
@@ -726,9 +1019,9 @@ function GearScoreCalc.OnNamePlateUnitAdded(unit, attempt)
     badge:Hide()
     attempt = attempt or 0
     if not guildName and attempt < SPONSOR_NAMEPLATE_MAX_RETRIES then
-        local guid = UnitGUID(unit)
+        local guid = SafeUnitGUID(unit)
         C_Timer.After(SPONSOR_NAMEPLATE_RETRY_DELAY, function()
-            if SPONSOR_NAMEPLATES[unit] == namePlate and UnitGUID(unit) == guid then
+            if SPONSOR_NAMEPLATES[unit] == namePlate and guid and SafeUnitGUID(unit) == guid then
                 GearScoreCalc.OnNamePlateUnitAdded(unit, attempt + 1)
             end
         end)
@@ -736,6 +1029,7 @@ function GearScoreCalc.OnNamePlateUnitAdded(unit, attempt)
 end
 
 function GearScoreCalc.OnNamePlateUnitRemoved(unit)
+    if type(unit) ~= "string" or IsSecret(unit) then return end
     local namePlate = SPONSOR_NAMEPLATES[unit]
     if namePlate and namePlate.gearScoreSponsorBadge then
         namePlate.gearScoreSponsorBadge:Hide()
@@ -744,7 +1038,8 @@ function GearScoreCalc.OnNamePlateUnitRemoved(unit)
 end
 
 function GearScoreCalc.OnInspectReady(inspectGUID)
-    if lastInspection and UnitGUID(lastInspection) == inspectGUID then
+    if type(inspectGUID) ~= "string" or IsSecret(inspectGUID) then return end
+    if lastInspection and SafeUnitGUID(lastInspection) == inspectGUID then
         local gs, avg, itemMissing = CalculateGearScoreAndAverageItemLevel(lastInspection)
 
         if itemMissing then
@@ -753,7 +1048,7 @@ function GearScoreCalc.OnInspectReady(inspectGUID)
             if INSPECT_RETRIES[inspectGUID] <= MAX_RETRIES then
                 C_Timer.After(INSPECT_RETRY_DELAY, function()
                     if lastInspection then
-                        NotifyInspect(lastInspection)
+                        pcall(NotifyInspect, lastInspection)
                     end
                 end)
             else
@@ -770,60 +1065,71 @@ function GearScoreCalc.OnInspectReady(inspectGUID)
     end
 end
 
+-- True when the inspected unit (Inspect window open) is a hunter.
+local function IsInspectingHunter()
+    if not InspectFrame or not InspectFrame:IsShown() then return false end
+    local _, classToken = SafeUnitClass(InspectFrame.unit)
+    return classToken == "HUNTER"
+end
+
 function GearScoreCalc.AppendItemScoreToTooltip(tooltip)
-    local _, itemLink = tooltip:GetItem()
-    if itemLink and IsEquippableItem(itemLink) then
-        local score, itemLevel, baseScore, enchantBonus, gemCount, hasEnchant, showMissingEnchant, socketCount =
-            CalculateItemScore(itemLink, PLAYER_CLASS)
-        local _, _, _, _, _, _, _, _, itemEquipLoc = GetItemInfo(itemLink)
-        if score and itemLevel and itemEquipLoc then
-            tooltip:AddLine("GearScore: " .. math.floor(score))
-            if GearScoreTBCClassicDB and GearScoreTBCClassicDB.showTooltipDetails then
-                tooltip:AddLine(TOOLTIP_DETAIL_INDENT .. "Base: " .. math.floor(baseScore) .. " GS")
-                if hasEnchant then
-                    tooltip:AddLine(TOOLTIP_DETAIL_INDENT .. "Enchant: |cff00ff00+" .. enchantBonus .. " GS|r")
-                elseif showMissingEnchant then
-                    local missingEnchantBonus = math.floor(baseScore * GS_ENCHANT_MODIFIER) - baseScore
-                    tooltip:AddLine(TOOLTIP_DETAIL_INDENT .. "Enchant: |cffff4040-" .. missingEnchantBonus .. " GS (missing)|r")
-                end
+    local okItem, _, itemLink = pcall(tooltip.GetItem, tooltip)
+    if not okItem or not IsUsableLink(itemLink) or not SafeIsEquippableItem(itemLink) then
+        return
+    end
 
-                if socketCount > 0 then
-                    local gemBonus = gemCount * GS_GEM_SCORE_PER_GEM
-                    local missingGemCount = socketCount - gemCount
-                    if missingGemCount == 0 then
-                        tooltip:AddLine(TOOLTIP_DETAIL_INDENT .. "Gems: |cff00ff00+" .. gemBonus .. " GS ("
-                            .. gemCount .. " x " .. GS_GEM_SCORE_PER_GEM .. ")|r")
-                    elseif gemCount == 0 then
-                        local missingGemBonus = missingGemCount * GS_GEM_SCORE_PER_GEM
-                        tooltip:AddLine(TOOLTIP_DETAIL_INDENT .. "Gems: |cffff4040-" .. missingGemBonus
-                            .. " GS missing (" .. missingGemCount .. " x " .. GS_GEM_SCORE_PER_GEM .. ")|r")
-                    else
-                        local missingGemBonus = missingGemCount * GS_GEM_SCORE_PER_GEM
-                        tooltip:AddLine(TOOLTIP_DETAIL_INDENT .. "Gems: |cff00ff00+" .. gemBonus .. " GS ("
-                            .. gemCount .. " x " .. GS_GEM_SCORE_PER_GEM .. ")|r, |cffff4040-" .. missingGemBonus
-                            .. " GS missing (" .. missingGemCount .. " x " .. GS_GEM_SCORE_PER_GEM .. ")|r")
-                    end
-                end
-                tooltip:AddLine(TOOLTIP_DETAIL_INDENT .. "iLvl: " .. itemLevel)
+    local score, itemLevel, r, g, b, itemEquipLoc, ready = ScoreItem(itemLink)
+    if not ready or not itemEquipLoc or not score or score <= 1 then
+        return
+    end
 
-                local equippedScore = GetEquippedComparisonScore(itemEquipLoc)
-                if equippedScore then
-                    local currentTotalScore = CalculateGearScoreAndAverageItemLevel("player")
-                    local scoreDifference = score - equippedScore
-                    local newTotalScore = currentTotalScore + scoreDifference
+    tooltip:AddLine("GearScore: " .. score, r, g, b)
 
-                    tooltip:AddLine(TOOLTIP_DETAIL_INDENT .. "Equipped: " .. math.floor(equippedScore) .. " GS")
-                    if scoreDifference > 0 then
-                        tooltip:AddLine(TOOLTIP_DETAIL_INDENT .. "Upgrade: |cff00ff00+" .. math.floor(scoreDifference) .. " GS|r")
-                    elseif scoreDifference < 0 then
-                        tooltip:AddLine(TOOLTIP_DETAIL_INDENT .. "Loss: |cffff4040" .. math.floor(scoreDifference) .. " GS|r")
-                    else
-                        tooltip:AddLine(TOOLTIP_DETAIL_INDENT .. "No change: |cff9d9d9d0 GS|r")
-                    end
-                    tooltip:AddLine(TOOLTIP_DETAIL_INDENT .. "New total: " .. math.floor(newTotalScore) .. " GS")
-                end
-            end
-            tooltip:Show()
+    -- Hunter score, as TacoTip shows it for hunters (or with a modifier key held)
+    if PLAYER_CLASS == "HUNTER" or IsModifierKeyDown() or IsInspectingHunter() then
+        local hunterScore = HunterItemScore(score, itemEquipLoc)
+        if hunterScore ~= score then
+            tooltip:AddLine("HunterScore: " .. hunterScore, r, g, b)
         end
     end
+
+    if GearScoreTBCClassicDB and GearScoreTBCClassicDB.showTooltipDetails then
+        -- Enchants and gems are informational only: they do not change the score.
+        local hasEnchant, showMissingEnchant, gemCount, socketCount = GetItemEnhancements(itemLink, itemEquipLoc)
+        if hasEnchant then
+            tooltip:AddLine(TOOLTIP_DETAIL_INDENT .. "Enchant: |cff00ff00yes|r")
+        elseif showMissingEnchant then
+            tooltip:AddLine(TOOLTIP_DETAIL_INDENT .. "Enchant: |cffff4040missing|r")
+        end
+
+        if socketCount > 0 then
+            local missingGemCount = socketCount - gemCount
+            if missingGemCount == 0 then
+                tooltip:AddLine(TOOLTIP_DETAIL_INDENT .. "Gems: |cff00ff00" .. gemCount .. "/" .. socketCount .. "|r")
+            else
+                tooltip:AddLine(TOOLTIP_DETAIL_INDENT .. "Gems: |cffff4040" .. gemCount .. "/" .. socketCount
+                    .. " (" .. missingGemCount .. " missing)|r")
+            end
+        end
+        tooltip:AddLine(TOOLTIP_DETAIL_INDENT .. "iLvl: " .. itemLevel)
+
+        local equippedScore, targetSlot = GetEquippedComparisonScore(itemEquipLoc)
+        if equippedScore then
+            local currentTotalScore = CalculateGearScoreAndAverageItemLevel("player")
+            local itemScore = score * GetPlayerSlotWeight(targetSlot)
+            local scoreDifference = itemScore - equippedScore
+            local newTotalScore = currentTotalScore + scoreDifference
+
+            tooltip:AddLine(TOOLTIP_DETAIL_INDENT .. "Equipped: " .. floor(equippedScore) .. " GS")
+            if scoreDifference > 0 then
+                tooltip:AddLine(TOOLTIP_DETAIL_INDENT .. "Upgrade: |cff00ff00+" .. floor(scoreDifference) .. " GS|r")
+            elseif scoreDifference < 0 then
+                tooltip:AddLine(TOOLTIP_DETAIL_INDENT .. "Loss: |cffff4040" .. floor(scoreDifference) .. " GS|r")
+            else
+                tooltip:AddLine(TOOLTIP_DETAIL_INDENT .. "No change: |cff9d9d9d0 GS|r")
+            end
+            tooltip:AddLine(TOOLTIP_DETAIL_INDENT .. "New total: " .. floor(newTotalScore) .. " GS")
+        end
+    end
+    tooltip:Show()
 end

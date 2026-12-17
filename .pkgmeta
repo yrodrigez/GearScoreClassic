@@ -8,3 +8,5 @@ ignore:
   - pictures
   - README.md
   - CHANGELOG.md
+  - deploy.bat
+  - tools
