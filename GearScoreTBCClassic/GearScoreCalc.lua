@@ -152,7 +152,7 @@ local INSPECT_RETRY_DELAY = 0.2
 local INSPECT_RETRIES = {}
 local FRAME_RETRY_DELAY = 0.5
 local FRAME_MAX_RETRIES = 5
-local ADDON_VERSION = "1.3.0"
+local ADDON_VERSION = "1.3.1"
 
 print("|cFFFFFF00" .. "GearScoreTBCClassic+ " .. "|r" .. "|cFF00FF00" .. ADDON_VERSION .. "|r" .. "|cFFFFFF00" .. " by " .. "|r" .. "|cFFFFA500" .. "gk646" .. "|r")
 

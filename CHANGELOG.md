@@ -1,5 +1,8 @@
 # Changelog
 
+## 1.3.1 - 2026-12-23
+- WoW Forever 1.60.2 support: the TOC also lists interface 16002, so the addon is not flagged out of date.
+
 ## 1.3.0 - 2026-12-17
 - Added WoW Forever (1.60.x) support.
 - Tooltips use `TooltipDataProcessor` on clients without the legacy `OnTooltipSetUnit`/`OnTooltipSetItem` scripts.
